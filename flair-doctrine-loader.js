@@ -82,27 +82,24 @@
     return { valide: erreurs.length === 0, erreurs, pipeline, autoriteScoring };
   }
 
-  function extraireDates(signal = {}, source = '') {
-    const valeurs = [
-      signal.date_signal,
-      signal.date_publication,
-      signal.published_at,
-      signal.created_at,
-      signal.updated_at
-    ].filter(Boolean);
+  const MILLISECONDES_PAR_JOUR = 86400000;
+  const AGE_MAX_SIGNAL = 180;
+  const AGE_MAX_SANS_INDICE_PROJET = 120;
 
-    const motifs = texte(source).match(/\b(?:20\d{2})[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])\b|\b(?:0?[1-9]|[12]\d|3[01])[/.](?:0?[1-9]|1[0-2])[/.](?:20\d{2})\b/g) || [];
-    return [...valeurs, ...motifs]
-      .map(value => {
-        const brut = texte(value);
-        let date = new Date(brut);
-        if (Number.isNaN(date.getTime())) {
-          const m = brut.match(/^(\d{1,2})[/.](\d{1,2})[/.](20\d{2})$/);
-          if (m) date = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-        }
-        return Number.isNaN(date.getTime()) ? null : date;
-      })
-      .filter(Boolean);
+  function lireDateDoctrinale(valeur, maintenant, jourActuel) {
+    const brut = texte(valeur);
+    const iso = brut.match(/^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}.*)?$/);
+    const fr = brut.match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/);
+    const dateCivile = iso?.[1] || (fr && [fr[3], fr[2].padStart(2, '0'), fr[1].padStart(2, '0')].join('-'));
+    if (!dateCivile) return null;
+
+    const jour = Date.parse(dateCivile);
+    if (!Number.isFinite(jour) || new Date(jour).toISOString().slice(0, 10) !== dateCivile) return null;
+    const instant = iso && brut.length > 10 ? Date.parse(brut) : jour;
+    if (!Number.isFinite(instant) || (iso && brut.length > 10 && instant > maintenant.getTime())) return null;
+
+    const ageJours = (jourActuel - jour) / MILLISECONDES_PAR_JOUR;
+    return ageJours >= 0 ? { date: new Date(instant), ageJours } : null;
   }
 
   function evaluerFraicheur(signal = {}, source = '') {
@@ -136,30 +133,45 @@
       'd ici 2026', 'd ici 2027', 'd ici 2028', 'en 2026', 'en 2027', 'en 2028', 'a venir', 'prochainement'
     ].some(indice => corpus.includes(indice));
 
-    const dates = extraireDates(signal, source);
     const maintenant = new Date();
-    const datePlusRecente = dates.length ? new Date(Math.max(...dates.map(d => d.getTime()))) : null;
-    const ageJours = datePlusRecente ? Math.floor((maintenant - datePlusRecente) / 86400000) : null;
+    const jourActuel = Date.UTC(maintenant.getFullYear(), maintenant.getMonth(), maintenant.getDate());
+    const dateSignal = lireDateDoctrinale(signal.date_signal, maintenant, jourActuel);
+    const datePublication = lireDateDoctrinale(signal.date_publication, maintenant, jourActuel)
+      || lireDateDoctrinale(signal.published_at, maintenant, jourActuel);
+    const dateReference = dateSignal || datePublication;
+    const ageJours = dateReference?.ageJours ?? null;
+
+    // Une phase distincte doit être annoncée ou engagée dans la preuve source,
+    // avec une publication datée. Les mots génériques du projet ne suffisent pas.
+    const preuveSource = normaliser(source || signal.texte_original || signal.resume_brut || signal.description)
+      .replace(/[’']/g, ' ');
+    const phaseDocumentee = /\b(?:annonce|annoncee|lance|lancee|engage|engagee|demarre|demarree|lancement|demarrage)\s+(?:(?:de|d|du|la|le|une|un|sa|son)\s+){0,3}(?:nouvelle phase|(?:deuxieme|seconde|troisieme|nouvelle) tranche)\b|\b(?:nouvelle phase|(?:deuxieme|seconde|troisieme|nouvelle) tranche)\s+(?:(?:a ete|est|vient d etre)\s+)?(?:annoncee|lancee|engagee|demarree)\b/.test(preuveSource);
+    const publicationRecente = datePublication && datePublication.ageJours <= AGE_MAX_SIGNAL;
+    const nouvellePhase = phaseDocumentee && publicationRecente;
 
     let statut = 'fenetre_non_demontrée';
     let conforme = false;
     let raison = 'Aucune preuve suffisante ne démontre une fenêtre commerciale encore ouverte.';
 
-    if (fermeture && !ouverture) {
-      statut = 'fenetre_fermee';
-      raison = 'Le texte contient des indices indiquant que le projet est terminé ou déjà mis en service sans nouvelle phase démontrée.';
-    } else if (ouverture && datePlusRecente && ageJours <= 550) {
+    if (nouvellePhase) {
       statut = 'fenetre_ouverte';
       conforme = true;
-      raison = 'Le signal associe une preuve d’activité future ou en cours à une date suffisamment récente.';
+      raison = 'Une publication récente documente l’annonce ou le lancement d’une nouvelle phase.';
+    } else if (fermeture) {
+      statut = 'fenetre_fermee';
+      raison = 'Le texte indique que le projet est terminé ou déjà mis en service, sans nouvelle phase datée et documentée.';
+    } else if (ageJours === null) {
+      raison = 'Aucune date de signal ou de publication valide et non future ne permet d’établir la fraîcheur.';
+    } else if (ageJours > AGE_MAX_SIGNAL) {
+      raison = 'Le signal dépasse 180 jours sans nouvelle phase documentée par une publication récente.';
     } else if (ouverture) {
+      statut = 'fenetre_ouverte';
+      conforme = true;
+      raison = 'Le signal est daté et le texte indique une activité future ou en cours.';
+    } else if (ageJours <= AGE_MAX_SANS_INDICE_PROJET) {
       statut = 'fenetre_ouverte_sous_reserve';
       conforme = true;
-      raison = 'Le texte contient une preuve d’activité future ou en cours, mais la datation doit être surveillée.';
-    } else if (datePlusRecente && ageJours <= 120) {
-      statut = 'fenetre_ouverte_sous_reserve';
-      conforme = true;
-      raison = 'La publication est récente, mais la fenêtre commerciale doit être confirmée par une preuve projet complémentaire.';
+      raison = 'Le signal est récent, mais la fenêtre commerciale doit être confirmée par une preuve projet complémentaire.';
     }
 
     return {
@@ -167,7 +179,7 @@
       conforme,
       raison,
       date_verification: maintenant.toISOString(),
-      date_reference: datePlusRecente ? datePlusRecente.toISOString() : null,
+      date_reference: dateReference?.date.toISOString() ?? null,
       age_jours: ageJours
     };
   }
