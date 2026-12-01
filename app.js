@@ -4525,18 +4525,25 @@ async function chercherNouvellesOpportunitesIA() {
     // V bêta — FLAIR ne lance pas encore une vraie collecte web temps réel.
     // Le bouton distribue une courte sélection de signaux préparés en réserve IA
     // vers la table relationnelle signaux_commerciaux.
-    const { data, error } = await window.FLAIR_DATA_SERVICES.signaux()
-      .select('*')
-      .eq('statut', 'reserve_ia')
-      .order('score_pertinence', { ascending: false, nullsFirst: false })
-      .order('created_at', { ascending: false })
-      // La réserve reste volontairement limitée, mais doit être assez large pour
-      // ne pas masquer les signaux récents derrière d'anciens scores élevés.
-      .limit(200);
+    const taillePage = 100;
+    const signauxReserve = [];
 
-    if (error) {
-      alert('Erreur recherche opportunités IA : ' + error.message);
-      return;
+    for (let debutPage = 0; ; debutPage += taillePage) {
+      const { data, error } = await window.FLAIR_DATA_SERVICES.signaux()
+        .select('*')
+        .eq('statut', 'reserve_ia')
+        .order('date_signal', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true })
+        .range(debutPage, debutPage + taillePage - 1);
+
+      if (error) {
+        alert('Erreur recherche opportunités IA : ' + error.message);
+        return;
+      }
+
+      const page = data || [];
+      signauxReserve.push(...page);
+      if (page.length < taillePage) break;
     }
 
     const { data: dejaDistribues, error: dejaError } = await window.FLAIR_DATA_SERVICES.signauxCommerciaux()
@@ -4549,10 +4556,30 @@ async function chercherNouvellesOpportunitesIA() {
     }
 
     const idsDejaDistribues = new Set((dejaDistribues || []).map(row => row.signal_id));
-    const opportunitesCompatibles = (data || [])
+    const maintenant = new Date();
+    const jourActuel = Date.UTC(maintenant.getFullYear(), maintenant.getMonth(), maintenant.getDate());
+    const millisecondesParJour = 86400000;
+    const opportunitesCompatibles = signauxReserve
       .filter(signal => !idsDejaDistribues.has(signal.id))
       .filter(signalDansPerimetreRegionPrepare)
       .map(signal => {
+        const dateSignal = signal.date_signal;
+        if (typeof dateSignal !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|[T ])/.test(dateSignal)) return null;
+
+        const dateCivile = dateSignal.slice(0, 10);
+        const jourSignal = Date.parse(dateCivile);
+        const instantSignal = Date.parse(dateSignal);
+        if (!Number.isFinite(jourSignal) || !Number.isFinite(instantSignal)) return null;
+        if (new Date(jourSignal).toISOString().slice(0, 10) !== dateCivile) return null;
+        if (dateSignal.length > 10 && instantSignal > maintenant.getTime()) return null;
+
+        const ageJours = (jourActuel - jourSignal) / millisecondesParJour;
+        if (ageJours < 0 || ageJours > 180) return null;
+
+        let prioriteFraicheur = 3;
+        if (ageJours <= 30) prioriteFraicheur = 1;
+        else if (ageJours <= 90) prioriteFraicheur = 2;
+
         const sourceDoctrine = signal.resume_brut || signal.description || signal.texte_original || signal.raison_score || signal.titre || '';
         const certification = certifierSignalFlair(signal, sourceDoctrine, 'ia_reserve');
         if (!certification.conforme) {
@@ -4567,6 +4594,7 @@ async function chercherNouvellesOpportunitesIA() {
         const signalCertifie = certification.signal;
         return {
           signal: signalCertifie,
+          prioriteFraicheur,
           analyse: calculerScoreDistributionIA(signalCertifie)
         };
       })
@@ -4584,7 +4612,14 @@ async function chercherNouvellesOpportunitesIA() {
         const profilsDetectes = enrichissement ? profilsMetiersDetectes(enrichissement) : [];
         return !profilsDetectes.length || compatibilite > 0 || score >= 45;
       })
-      .sort((a, b) => (Number(b.analyse?.resultat?.score_pertinence) || 0) - (Number(a.analyse?.resultat?.score_pertinence) || 0))
+      .sort((a, b) => {
+        const differencePriorite = a.prioriteFraicheur - b.prioriteFraicheur;
+        if (differencePriorite) return differencePriorite;
+
+        const scoreA = Number(a.analyse?.resultat?.score_pertinence) || 0;
+        const scoreB = Number(b.analyse?.resultat?.score_pertinence) || 0;
+        return scoreB - scoreA;
+      })
       // FLAIR V2.5 — 5 signaux maximum par clic IA, tout en conservant 3 clics/jour.
       // Objectif : donner suffisamment de matière sans transformer FLAIR en base de données à fouiller.
       .slice(0, 5);
